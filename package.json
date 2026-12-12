@@ -6,7 +6,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/schedule.test.js",
+    "test": "node test/schedule.test.js && node test/security.test.js",
     "icons": "node scripts/make-icons.js"
   },
   "engines": { "node": ">=18" },

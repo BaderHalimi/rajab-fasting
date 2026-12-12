@@ -5,12 +5,14 @@ const path = require('path');
 const webpush = require('web-push');
 const { Store } = require('./lib/store');
 const { METHODS, localParts, dueEvents, prayerTimesAbs } = require('./lib/schedule');
+const { cleanSubscription, clientIp: clientIpOf } = require('./lib/validate');
 
 const PORT = +process.env.PORT || 3000;
-const HOST = process.env.HOST || '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1'; // put a reverse proxy (Apache/nginx) in front; set HOST=0.0.0.0 only if you must
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const MAX_DEVICES = +process.env.MAX_DEVICES || 50000;   // push subscriptions kept
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:admin@example.com';
 
 const daysFile = JSON.parse(fs.readFileSync(path.join(PUBLIC_DIR, 'days.json'), 'utf8'));
@@ -23,7 +25,7 @@ let vapid = null;
 try { vapid = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'vapid.json'), 'utf8')); } catch {}
 if (!vapid) {
   vapid = webpush.generateVAPIDKeys();
-  fs.writeFileSync(path.join(DATA_DIR, 'vapid.json'), JSON.stringify(vapid));
+  fs.writeFileSync(path.join(DATA_DIR, 'vapid.json'), JSON.stringify(vapid), { mode: 0o600 });
   console.log('Generated new VAPID keys in data/vapid.json');
 }
 webpush.setVapidDetails(VAPID_SUBJECT, vapid.publicKey, vapid.privateKey);
@@ -36,14 +38,6 @@ function validTz(tz) {
   if (typeof tz !== 'string' || tz.length > 64) return false;
   try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; }
 }
-function cleanSubscription(s) {
-  if (!s || typeof s !== 'object') return null;
-  const { endpoint, keys } = s;
-  if (typeof endpoint !== 'string' || !/^https:\/\//.test(endpoint) || endpoint.length > 1000) return null;
-  if (!keys || typeof keys.p256dh !== 'string' || typeof keys.auth !== 'string') return null;
-  if (keys.p256dh.length > 200 || keys.auth.length > 100) return null;
-  return { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
-}
 function cleanPrefs(p) {
   const out = {};
   if (!p || typeof p !== 'object') return out;
@@ -54,21 +48,21 @@ function cleanPrefs(p) {
 
 // ---- rate limit (per IP, in memory) ----------------------------------------
 const buckets = new Map();
-function limited(ip, max) {
+function limited(ip, max, scope = '') {
   const now = Date.now();
-  let b = buckets.get(ip);
-  if (!b || b.reset < now) { b = { n: 0, reset: now + 60000 }; buckets.set(ip, b); }
+  const key = scope + '|' + ip;
+  let b = buckets.get(key);
+  if (!b || b.reset < now) { b = { n: 0, reset: now + 60000 }; buckets.set(key, b); }
   return ++b.n > max;
 }
-setInterval(() => { const now = Date.now(); for (const [k, b] of buckets) if (b.reset < now) buckets.delete(k); }, 60000).unref();
+const lastTest = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of buckets) if (b.reset < now) buckets.delete(k);
+  for (const [k, t] of lastTest) if (now - t > 60000) lastTest.delete(k);
+}, 60000).unref();
 
-function clientIp(req) {
-  if (TRUST_PROXY) {
-    const x = req.headers['x-forwarded-for'];
-    if (x) return String(x).split(',')[0].trim();
-  }
-  return req.socket.remoteAddress || '?';
-}
+const clientIp = (req) => clientIpOf(req, TRUST_PROXY);
 
 // ---- anonymous adhkar leaderboard ---------------------------------------------------
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -95,7 +89,7 @@ function standing(sorted, mine) {
 // ---- API ---------------------------------------------------------------------
 function json(res, code, obj, extra) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra });
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...extra });
   res.end(body);
 }
 
@@ -108,11 +102,9 @@ function readBody(req) {
   });
 }
 
-const lastTest = new Map();
-
 async function handleApi(req, res, url) {
   const ip = clientIp(req);
-  if (limited(ip, req.method === 'POST' ? 120 : 120)) return json(res, 429, { error: 'rate' });
+  if (limited(ip, 120)) return json(res, 429, { error: 'rate' });
 
   if (req.method === 'GET' && url.pathname === '/api/config') return json(res, 200, { vapidPublicKey: vapid.publicKey });
 
@@ -127,13 +119,17 @@ async function handleApi(req, res, url) {
   try { b = await readBody(req); } catch { return json(res, 400, { error: 'bad body' }); }
   if (!ID_RE.test(b.deviceId || '')) return json(res, 400, { error: 'deviceId' });
 
+  // stricter per-IP limits on the endpoints that create or change stored data
+  if (url.pathname === '/api/device' && limited(ip, 20, 'device')) return json(res, 429, { error: 'rate' });
+  if (url.pathname === '/api/test' && limited(ip, 6, 'test')) return json(res, 429, { error: 'rate' });
+
   if (url.pathname === '/api/vote') {
     const s = STATUS[b.status];
     if (!s || !DAY_IDS.has(b.day)) return json(res, 400, { error: 'vote' });
     // no votes for days that are more than ~2 days in the future (UTC)
     const limit = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
     if (b.day > limit) return json(res, 400, { error: 'future' });
-    store.vote(b.day, b.deviceId, s);
+    if (!store.vote(b.day, b.deviceId, s)) return json(res, 503, { error: 'full' });
     return json(res, 200, { ok: true, count: store.counts[b.day] || 0 });
   }
 
@@ -141,7 +137,7 @@ async function handleApi(req, res, url) {
     const total = b.total;
     if (typeof b.date !== 'string' || !DATE_RE.test(b.date) || b.date < '2026-12-01' || b.date > dayShift(2)) return json(res, 400, { error: 'date' });
     if (!Number.isInteger(total) || total < 0 || total > 200000) return json(res, 400, { error: 'total' });
-    store.setAdhkar(b.date, b.deviceId, total);
+    if (!store.setAdhkar(b.date, b.deviceId, total)) return json(res, 503, { error: 'full' });
     boardCache.t = 0;
     return json(res, 200, { ok: true });
   }
@@ -173,6 +169,7 @@ async function handleApi(req, res, url) {
     const old = store.devices.get(b.deviceId);
     const sub = b.subscription === undefined ? old && old.sub : cleanSubscription(b.subscription);
     if (!sub) return json(res, b.subscription === undefined ? 200 : 400, b.subscription === undefined ? { ok: true, stored: false } : { error: 'subscription' });
+    if (!old && store.devices.size >= MAX_DEVICES) return json(res, 503, { error: 'full' });
     const lat = +b.lat, lon = +b.lon;
     if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) || b.lat == null || b.lon == null) return json(res, 400, { error: 'location' });
     if (!validTz(b.tz)) return json(res, 400, { error: 'tz' });
@@ -234,6 +231,11 @@ const server = http.createServer((req, res) => {
     handleApi(req, res, url).catch((e) => { console.error(e); if (!res.headersSent) json(res, 500, { error: 'server' }); });
   } else serveStatic(req, res, url);
 });
+
+server.requestTimeout = 15000;
+server.headersTimeout = 10000;
+server.keepAliveTimeout = 5000;
+server.maxHeadersCount = 50;
 
 // ---- push sending + scheduler ----------------------------------------------------
 async function sendPush(id, dev, payload) {

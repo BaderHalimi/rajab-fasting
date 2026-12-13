@@ -32,7 +32,7 @@ webpush.setVapidDetails(VAPID_SUBJECT, vapid.publicKey, vapid.privateKey);
 
 // ---- helpers --------------------------------------------------------------
 const ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
-const STATUS = { fast: 'f', no: 'n', excuse: 'e' };
+const STATUS = { fast: 'f', no: 'n' };
 
 function validTz(tz) {
   if (typeof tz !== 'string' || tz.length > 64) return false;

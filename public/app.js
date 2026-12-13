@@ -78,6 +78,9 @@
     S = saved ? { ...fresh(), ...saved } : fresh();
   } catch { S = fresh(); }
   S.prefs = { ...DEFAULT_PREFS, ...(S.prefs || {}) };
+  // the "excuse" answer was removed: forget any earlier choice of it
+  for (const k of Object.keys(S.history || {})) if (S.history[k] !== 'fast' && S.history[k] !== 'no') delete S.history[k];
+  for (const k of Object.keys(S.pending || {})) if (S.pending[k] !== 'fast' && S.pending[k] !== 'no') delete S.pending[k];
   S.method = 'mwl'; // fixed: no user setting for the calculation method
   S.offset = 0;     // fixed: the fasting days follow the schedule in days.json
   const save = () => { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch { /* private mode */ } };
@@ -280,10 +283,9 @@
           <div class="answers">
             <button class="ans yes" data-act="vote" data-day="${today.id}" data-st="fast">نعم، صمت ✅</button>
             <button class="ans no" data-act="vote" data-day="${today.id}" data-st="no">لا</button>
-            <button class="ans ex" data-act="vote" data-day="${today.id}" data-st="excuse">كان لدي عذر قوي<small>مرض، حادث…</small></button>
           </div>`;
       } else {
-        const msg = { fast: 'تقبّل الله صيامك 🤍', no: 'لا بأس، الله يعينك على القادم 🤍', excuse: 'شفاك الله وعافاك، والله يعلم عذرك 🤍' }[ans];
+        const msg = { fast: 'تقبّل الله صيامك 🤍', no: 'لا بأس، الله يعينك على القادم 🤍' }[ans];
         h += `<h2>${msg}</h2><button class="link" data-act="openDay" data-id="${today.id}">تغيير إجابتي</button>`;
       }
       h += `<div class="count"><b id="heroCount" data-day="${today.id}">${countText(today.id)}</b><span>صائم معك اليوم</span></div>`;
@@ -307,7 +309,6 @@
         <div class="mini">
           <button class="chipbtn" data-act="vote" data-day="${y.id}" data-st="fast">صمت</button>
           <button class="chipbtn" data-act="vote" data-day="${y.id}" data-st="no">لا</button>
-          <button class="chipbtn" data-act="vote" data-day="${y.id}" data-st="excuse">عذر</button>
         </div></div>`;
     }
     if (!S.notif && last && t <= last.local) {
@@ -470,21 +471,19 @@
     const finished = last && t > last.local;
     const passed = eff.filter((d) => d.local <= t);
     const fasted = eff.filter((d) => S.history[d.id] === 'fast').length;
-    const excused = eff.filter((d) => S.history[d.id] === 'excuse').length;
     let h = `<div class="card-head"><h3>${finished ? 'ملخص رجب ✨' : 'رحلتي في رجب'}</h3></div>`;
     h += `<p class="big"><b>${fasted}</b> ${fasted === 1 ? 'يوم' : 'أيام'} صمتُها <span class="muted">من أصل ${passed.length} ${finished ? 'يومًا' : 'مضت'}</span></p>`;
-    if (excused) h += `<p class="muted">و ${excused} ${excused === 1 ? 'يوم' : 'أيام'} كان لك فيها عذر</p>`;
     h += '<div class="chips">';
     for (const d of eff) {
       const st = S.history[d.id];
       const future = d.local > t;
       const cls = st ? st : future ? 'future' : 'open';
-      const icon = { fast: '✓', no: '–', excuse: '♥' }[st] || '';
+      const icon = { fast: '✓', no: '–' }[st] || '';
       h += `<button class="chip ${cls}" ${future ? 'disabled' : `data-act="openDay" data-id="${d.id}"`} aria-label="${weekday(d.local)} ${d.hijri}">
         <span class="cw">${weekday(d.local)}</span><b>${ddmm(d.local)}</b><span class="ci">${icon}</span></button>`;
     }
     h += '</div>';
-    h += `<div class="legend"><span><i class="d fast"></i>صمت</span><span><i class="d excuse"></i>عذر</span><span><i class="d no"></i>لم أصم</span><span><i class="d open"></i>بلا إجابة</span></div>`;
+    h += `<div class="legend"><span><i class="d fast"></i>صمت</span><span><i class="d no"></i>لم أصم</span><span><i class="d open"></i>بلا إجابة</span></div>`;
     if (fasted > 0) h += `<button class="btn ghost wide" data-act="share">شارك إنجازك 📤</button>`;
     $('#journey').innerHTML = h;
     return finished;
@@ -549,10 +548,10 @@
     const d = effDays().find((x) => x.id === id);
     if (!d) return;
     const cur = S.history[id];
-    const btn = (st, label) => `<button class="ans ${st === 'fast' ? 'yes' : st === 'no' ? 'no' : 'ex'} ${cur === st ? 'sel' : ''}" data-act="voteClose" data-day="${id}" data-st="${st}">${label}</button>`;
+    const btn = (st, label) => `<button class="ans ${st === 'fast' ? 'yes' : 'no'} ${cur === st ? 'sel' : ''}" data-act="voteClose" data-day="${id}" data-st="${st}">${label}</button>`;
     openSheet(`<h3>${weekday(d.local)} ${d.hijri} <span class="muted">(${ddmm(d.local)})</span></h3>
       <p class="muted">هل صمت هذا اليوم؟</p>
-      <div class="answers">${btn('fast', 'نعم، صمت ✅')}${btn('no', 'لا')}${btn('excuse', 'كان لدي عذر قوي')}</div>
+      <div class="answers">${btn('fast', 'نعم، صمت ✅')}${btn('no', 'لا')}</div>
       <button class="btn ghost wide" data-act="closeSheet">إغلاق</button>`, 'day');
   }
 
